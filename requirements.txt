@@ -1,0 +1,6 @@
+flask>=3.0
+
+# Pozostałe pakiety instalujemy przez apt (NIE przez pip), bo muszą pasować do systemu:
+#   sudo apt install -y python3-picamera2 python3-opencv python3-numpy hailo-all
+# Venv tworzymy z --system-site-packages, żeby je widział:
+#   python3 -m venv --system-site-packages .venv
