@@ -2,22 +2,29 @@
 """
 Serwer podgladu kamer z detekcja obiektow na ukladzie Hailo.
 
-- Kamery CSI (Camera Module 3) wykrywane automatycznie (Pi 5 = max 2).
-- Opcjonalnie kamery USB: --usb 0,1
+- Wszystkie kamery wykrywane automatycznie i uzywane naraz:
+  Raspberry Pi Camera Module (CSI), Logitech (np. C910), Alcor 058f:5608 i inne UVC.
+- Ograniczenia: --csi N (0 = bez CSI), --usb '' (bez USB), --usb-match ID_lub_nazwa
+- Lista wykrytych kamer USB: --list-usb
 - Obraz z ramkami wykryc dostepny w przegladarce: http://ADRES_PI:8000
 - Pojedynczy strumien MJPEG: http://ADRES_PI:8000/video/0
 """
 import argparse
 import glob
+import html
 import logging
 import os
+import re
 import threading
 import time
 
 import cv2
 from flask import Flask, Response, abort, jsonify
 
-from picamera2 import Picamera2
+try:
+    from picamera2 import Picamera2  # potrzebne tylko dla kamer CSI
+except Exception:
+    Picamera2 = None
 
 try:
     from picamera2.devices import Hailo
@@ -78,8 +85,9 @@ log = logging.getLogger("camera_server")
 class CsiSource:
     """Kamera CSI (Picamera2): strumien main do podgladu + lores do modelu."""
 
-    def __init__(self, index, size, fps, model_size):
+    def __init__(self, index, size, fps, model_size, label=""):
         self.name = f"CSI {index}"
+        self.title = f"{self.name}: {label}" if label else self.name
         self.model_size = model_size
         self.cam = Picamera2(index)
         kwargs = {
@@ -110,30 +118,85 @@ class CsiSource:
 
 
 class UsbSource:
-    """Kamera USB (UVC) przez OpenCV."""
+    """Kamera USB (UVC, np. 4World) przez OpenCV/V4L2, z automatycznym ponownym
+    polaczeniem po odlaczeniu i przepieciu kabla."""
 
-    def __init__(self, device, n, size, fps, model_size):
+    REOPEN_AFTER_FAILURES = 10  # tyle nieudanych odczytow = uznajemy, ze kamera znikla
+    REOPEN_DELAY = 2.0          # s pomiedzy probami ponownego otwarcia
+
+    def __init__(self, device, n, size, fps, model_size, fourcc="MJPG", label=""):
         self.name = f"USB {n}"
+        self.title = f"{self.name}: {label}" if label else self.name
+        self.device = device
+        self.size = size
+        self.fps = fps
         self.model_size = model_size
-        self.cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
-        self.cap.set(cv2.CAP_PROP_FPS, fps)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        if not self.cap.isOpened():
-            raise RuntimeError(f"Nie mozna otworzyc kamery USB {device}")
+        self.fourcc = fourcc.upper()
+        self.cap = None
+        self.failures = 0
+        self._open()  # przy pierwszym uruchomieniu blad konczy program
+
+    def _open(self):
+        cap = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Nie mozna otworzyc kamery USB {self.device}")
+        # FOURCC musi byc ustawiony PRZED rozdzielczoscia: kamery UVC w trybie
+        # YUYV daja przy 720p tylko kilka FPS, MJPG - pelna plynnosc.
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+        cap.set(cv2.CAP_PROP_FPS, self.fps)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)  # np. Logitech C910; kamery bez AF ignoruja
+
+        code = int(cap.get(cv2.CAP_PROP_FOURCC))
+        got_fourcc = "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4))
+        got_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        got_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        got_fps = cap.get(cv2.CAP_PROP_FPS)
+        log.info("[%s] %s: %dx%d @ %.0f FPS, format %s",
+                 self.name, self.device, got_w, got_h, got_fps, got_fourcc)
+        if (got_w, got_h) != tuple(self.size):
+            log.warning("[%s] kamera nie obsluguje %dx%d - uzywa %dx%d "
+                        "(sprawdz: v4l2-ctl -d %s --list-formats-ext)",
+                        self.name, *self.size, got_w, got_h, self.device)
+        if got_fourcc != self.fourcc:
+            log.warning("[%s] kamera nie przyjela formatu %s (jest %s) - "
+                        "przy wyzszych rozdzielczosciach moze byc malo FPS",
+                        self.name, self.fourcc, got_fourcc)
+        self.cap = cap
+        self.failures = 0
 
     def read(self):
+        if self.cap is None:  # kamera byla odlaczona - probujemy wrocic
+            time.sleep(self.REOPEN_DELAY)
+            try:
+                self._open()
+                log.info("[%s] kamera polaczona ponownie", self.name)
+            except Exception as e:
+                log.debug("[%s] ponowne otwarcie nieudane: %s", self.name, e)
+                return None, None
+
         ok, frame = self.cap.read()
-        if not ok:
-            time.sleep(0.5)
+        if not ok or frame is None:
+            self.failures += 1
+            if self.failures >= self.REOPEN_AFTER_FAILURES:
+                log.warning("[%s] brak klatek - kamera odlaczona? Czekam na powrot...",
+                            self.name)
+                self.cap.release()
+                self.cap = None
+            else:
+                time.sleep(0.05)
             return None, None
+        self.failures = 0
         lores = cv2.resize(frame, self.model_size) if self.model_size else None
         return frame, lores
 
     def close(self):
-        self.cap.release()
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
 
 
 # --------------------------------------------------------------------------
@@ -142,7 +205,8 @@ class UsbSource:
 class Stream:
     def __init__(self, source):
         self.source = source
-        self.name = source.name
+        self.name = source.name  # "CSI 0" / "USB 1" - do tras /csi/N, /usb/N
+        self.title = getattr(source, "title", source.name)  # z modelem, do podgladu
         self.jpeg = None
         self.counter = 0
         self.cond = threading.Condition()
@@ -236,7 +300,7 @@ def worker(stream, hailo, hailo_lock, args, stop_event):
             now = time.time()
             stream.fps = 0.9 * stream.fps + 0.1 * (1.0 / max(now - prev, 1e-6))
             prev = now
-            cv2.putText(main, f"{stream.name}  {stream.fps:.1f} FPS", (10, 25),
+            cv2.putText(main, f"{stream.title}  {stream.fps:.1f} FPS", (10, 25),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
 
             ok, jpg = cv2.imencode(".jpg", main, enc)
@@ -273,8 +337,8 @@ def create_app(streams):
     @app.route("/")
     def index():
         cells = "".join(
-            f'<div class="cell"><img src="/video/{i}" alt="{s.name}">'
-            f'<span class="tag">{s.name}</span></div>'
+            f'<div class="cell"><img src="/video/{i}" alt="{html.escape(s.title)}">'
+            f'<span class="tag">{html.escape(s.title)}</span></div>'
             for i, s in enumerate(streams)
         )
         return PAGE.replace("__CELLS__", cells)
@@ -317,7 +381,7 @@ def create_app(streams):
     @app.route("/stats")
     def stats():
         return jsonify([
-            {"id": i, "name": s.name, "fps": round(s.fps, 1),
+            {"id": i, "name": s.name, "title": s.title, "fps": round(s.fps, 1),
              "inference_ms": round(s.infer_ms, 1), "detections": s.detections}
             for i, s in enumerate(streams)
         ])
@@ -325,18 +389,94 @@ def create_app(streams):
     return app
 
 
-def resolve_usb_devices(spec):
-    """'auto' = kamery USB z /dev/v4l/by-id; inaczej indeksy/sciezki po przecinku."""
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _symlink_to(dev, directory):
+    """Sciezka z katalogu (by-id / by-path) wskazujaca na /dev/videoX 'index0'."""
+    for p in sorted(glob.glob(os.path.join(directory, "*-video-index0"))):
+        if os.path.realpath(p) == os.path.realpath(dev):
+            return p
+    return ""
+
+
+def _sysfs_usb_cameras():
+    """Kamery USB z /sys/class/video4linux: lista slownikow
+    {name, dev, usbid}. Tylko wezel 'index0' (obraz; index1 to zwykle metadane)
+    i tylko urzadzenia na magistrali USB (bez dekoderow wewnetrznych Pi).
+    usbid = 'vvvv:pppp' jak w `lsusb`, np. 058f:5608."""
+    cams = []
+    for node in sorted(glob.glob("/sys/class/video4linux/video*"),
+                       key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0)):
+        if _read(os.path.join(node, "index")) != "0":
+            continue
+        real = os.path.realpath(os.path.join(node, "device"))
+        if "/usb" not in real:
+            continue
+        # katalog interfejsu USB -> rodzic to urzadzenie z idVendor/idProduct
+        usbid = "{}:{}".format(_read(os.path.join(real, "..", "idVendor")),
+                               _read(os.path.join(real, "..", "idProduct"))).lower()
+        dev = "/dev/" + os.path.basename(node)
+        cams.append({"name": _read(os.path.join(node, "name")), "dev": dev,
+                     "usbid": usbid,
+                     "by_id": _symlink_to(dev, "/dev/v4l/by-id"),
+                     "by_path": _symlink_to(dev, "/dev/v4l/by-path")})
+
+    # Stabilna sciezka: by-id (nazwa+numer seryjny) jest dobra, dopoki kamery sa
+    # rozne. Dwie identyczne kamery bez numeru seryjnego maja te sama nazwe i
+    # tylko jedna dostaje wpis by-id - wtedy uzywamy by-path (fizyczny port USB),
+    # ktory jest unikalny i nie zmienia sie po restarcie.
+    for c in cams:
+        twins = [o for o in cams if (o["usbid"], o["name"]) == (c["usbid"], c["name"])]
+        if len(twins) == 1 and c["by_id"]:
+            c["dev"] = c["by_id"]
+        elif c["by_path"]:
+            c["dev"] = c["by_path"]
+    # stala kolejnosc (USB 0, USB 1...) niezalezna od kolejnosci /dev/videoX
+    cams.sort(key=lambda c: c["by_path"] or c["dev"])
+    return cams
+
+
+def list_usb_cameras():
+    """Wypisuje wykryte kamery USB (do wyboru wartosci --usb / --usb-match)."""
+    cams = _sysfs_usb_cameras()
+    if not cams:
+        print("Nie wykryto zadnej kamery USB (sprawdz kabel i `lsusb`).")
+        return
+    for n, c in enumerate(cams):
+        print(f"USB {n}: {c['usbid'] or '????:????'}  {c['name']}\n    {c['dev']}")
+
+
+def resolve_usb_devices(spec, match=""):
+    """'auto' = wszystkie kamery USB; inaczej indeksy/sciezki po przecinku.
+    match = filtr dla 'auto', bez wzgledu na wielkosc liter: ID USB z `lsusb`
+    (np. 058f:5608) albo fragment nazwy (np. 'alcor', 'webcamera')."""
     spec = spec.strip()
     if not spec:
         return []
-    if spec == "auto":
-        devs = sorted(glob.glob("/dev/v4l/by-id/*-video-index0"))
-        if not devs:
-            log.warning("--usb auto: nie znaleziono kamer USB w /dev/v4l/by-id")
-        return devs
-    return [int(x) if x.strip().isdigit() else x.strip()
-            for x in spec.split(",") if x.strip()]
+    if spec != "auto":
+        devs = [int(x) if x.strip().isdigit() else x.strip()
+                for x in spec.split(",") if x.strip()]
+        known = {os.path.realpath(c["dev"]): c["name"] for c in _sysfs_usb_cameras()}
+        return [(d, known.get(os.path.realpath(f"/dev/video{d}" if isinstance(d, int)
+                                                else d), "")) for d in devs]
+
+    cams = _sysfs_usb_cameras()
+    if match:
+        m = match.strip().lower()
+        cams = [c for c in cams
+                if m == c["usbid"] or m in c["name"].lower()
+                or m in os.path.basename(c["dev"]).lower()]
+    if not cams:
+        log.warning("--usb auto: nie znaleziono kamer USB%s. "
+                    "Uruchom z --list-usb, aby zobaczyc dostepne urzadzenia.",
+                    f" pasujacych do '{match}'" if match else "")
+    return [(c["dev"], c["name"]) for c in cams]
 
 
 def parse_args():
@@ -357,11 +497,56 @@ def parse_args():
     p.add_argument("--fps", type=int, default=20)
     p.add_argument("--quality", type=int, default=75, help="jakosc JPEG 1-100")
     p.add_argument("--csi", type=int, default=None,
-                   help="ile kamer CSI uzyc (domyslnie: wszystkie wykryte)")
-    p.add_argument("--usb", default="",
-                   help="kamery USB: 'auto' albo lista indeksow/sciezek, np. 8 lub "
-                        "/dev/v4l/by-id/usb-...-video-index0")
+                   help="ile kamer CSI uzyc (domyslnie: wszystkie wykryte, 0 = bez CSI)")
+    p.add_argument("--usb", default="auto",
+                   help="kamery USB: 'auto' (domyslnie), '' (wylacz) albo lista "
+                        "indeksow/sciezek, np. 0 lub /dev/v4l/by-id/usb-...-video-index0")
+    p.add_argument("--usb-match", default="",
+                   help="przy --usb auto: tylko kamery o tym ID USB z lsusb "
+                        "(np. 058f:5608) lub z tym fragmentem nazwy (np. alcor)")
+    p.add_argument("--usb-format", default="MJPG", choices=["MJPG", "YUYV"],
+                   help="format obrazu z kamery USB (MJPG = plynniej)")
+    p.add_argument("--list-usb", action="store_true",
+                   help="wypisz wykryte kamery USB i zakoncz")
     return p.parse_args()
+
+
+def open_sources(args, size, model_size):
+    """Otwiera wszystkie kamery: najpierw CSI, potem USB. Kamera, ktora sie nie
+    otworzy (zajeta, uszkodzona), jest pomijana - reszta dziala dalej."""
+    sources = []
+
+    if args.csi != 0:
+        if Picamera2 is None:
+            if args.csi:  # jawnie zadane --csi N
+                raise SystemExit("Brak picamera2 (wymagane dla --csi): "
+                                 "sudo apt install python3-picamera2")
+            log.info("Brak picamera2 - pomijam kamery CSI")
+        else:
+            try:
+                infos = Picamera2.global_camera_info()
+            except Exception:
+                log.exception("Nie mozna odczytac listy kamer libcamera")
+                infos = []
+            log.info("libcamera cameras: %s",
+                     [(c.get("Num"), c.get("Model"), c.get("Id")) for c in infos])
+            # libcamera wymienia tez kamery USB (UVC) - te obslugujemy przez OpenCV
+            csi = [c for c in infos if "usb" not in str(c.get("Id", "")).lower()]
+            for c in csi[:args.csi] if args.csi else csi:
+                try:
+                    sources.append(CsiSource(c["Num"], size, args.fps, model_size,
+                                             str(c.get("Model", ""))))
+                except Exception as e:
+                    log.error("Kamera CSI %s niedostepna (zajeta?): %s", c.get("Num"), e)
+
+    for n, (dev, label) in enumerate(resolve_usb_devices(args.usb, args.usb_match)):
+        log.info("Kamera USB %d -> %s (%s)", n, dev, label or "?")
+        try:
+            sources.append(UsbSource(dev, n, size, args.fps, model_size,
+                                     args.usb_format, label))
+        except Exception as e:
+            log.error("Kamera USB %d (%s) niedostepna: %s", n, dev, e)
+    return sources
 
 
 def main():
@@ -369,6 +554,9 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s")
     global LABELS
     args = parse_args()
+    if args.list_usb:
+        list_usb_cameras()
+        return
     LABELS = pick_labels(args.hef, args.labels)
 
     hailo_ctx = None
@@ -392,22 +580,11 @@ def main():
     size = (args.width, args.height)
     sources = []
     try:
-        infos = Picamera2.global_camera_info()
-        log.info("libcamera cameras: %s",
-                 [(c.get("Num"), c.get("Model"), c.get("Id")) for c in infos])
-        # libcamera wymienia tez kamery USB (UVC) - te obslugujemy osobno przez OpenCV
-        csi_nums = [c["Num"] for c in infos
-                    if "usb" not in str(c.get("Id", "")).lower()]
-        if args.csi is not None:
-            csi_nums = csi_nums[:args.csi]
-        for i in csi_nums:
-            sources.append(CsiSource(i, size, args.fps, model_size))
-        for n, dev in enumerate(resolve_usb_devices(args.usb)):
-            log.info("Kamera USB %d: %s", n, dev)
-            sources.append(UsbSource(dev, n, size, args.fps, model_size))
+        sources.extend(open_sources(args, size, model_size))
 
         if not sources:
-            raise SystemExit("Nie znaleziono zadnej kamery.")
+            raise SystemExit("Nie znaleziono zadnej kamery. Sprawdz kabel USB "
+                             "i uruchom z --list-usb.")
 
         streams = [Stream(s) for s in sources]
         stop_event = threading.Event()
@@ -416,7 +593,7 @@ def main():
             threading.Thread(target=worker, daemon=True,
                              args=(st, hailo, hailo_lock, args, stop_event)).start()
 
-        log.info("Kamery: %s", ", ".join(s.name for s in streams))
+        log.info("Kamery: %s", ", ".join(s.title for s in streams))
         log.info("Otworz w przegladarce: http://<ADRES_PI>:%d", args.port)
         create_app(streams).run(host=args.host, port=args.port,
                                 threaded=True, debug=False)

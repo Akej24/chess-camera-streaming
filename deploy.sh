@@ -14,7 +14,7 @@ echo ">> Kopiuje pliki"
 scp camera_server.py requirements.txt README.md "$PI:$DEST/"
 
 echo ">> Instaluje zaleznosci (apt + venv)"
-ssh -t "$PI" "sudo apt-get install -y python3-picamera2 python3-opencv python3-numpy hailo-all \
+ssh -t "$PI" "sudo apt-get install -y python3-picamera2 python3-opencv python3-numpy hailo-all v4l-utils \
   && cd $DEST \
   && python3 -m venv --system-site-packages .venv \
   && .venv/bin/pip install -r requirements.txt"
